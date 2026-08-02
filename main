@@ -1,0 +1,712 @@
+# MAYA 2023+ — ANALIZADOR GENERAL DE TOPOLOGÍA Y RIG
+
+import os
+import re
+import csv
+import json
+import hashlib
+import datetime
+import statistics
+
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+
+
+# ============================================================
+# CAMBIA ÚNICAMENTE ESTE NOMBRE PARA CADA PERSONAJE
+# ============================================================
+
+MODEL_NAME = "M3"
+
+# Carpeta donde se guardarán todos los reportes
+OUTPUT_DIR = r"D:\animationbio\recursos maya\modelos riggeados_animationmethods"
+
+
+def short_name(node):
+    return node.split("|")[-1].split(":")[-1]
+
+
+def namespace_of(node):
+    leaf = node.split("|")[-1]
+
+    if ":" in leaf:
+        return leaf.rsplit(":", 1)[0]
+
+    return ""
+
+
+def safe_filename(text):
+    return re.sub(
+        r"[^A-Za-z0-9_.-]+",
+        "_",
+        text
+    ).strip("_")
+
+
+def selected_root():
+    selected = cmds.ls(
+        selection=True,
+        long=True
+    ) or []
+
+    if not selected:
+        raise RuntimeError(
+            "Selecciona en el Outliner el grupo principal "
+            "del personaje antes de ejecutar el script."
+        )
+
+    node = selected[0]
+
+    if cmds.nodeType(node) == "mesh":
+        parent = cmds.listRelatives(
+            node,
+            parent=True,
+            fullPath=True
+        ) or []
+
+        if parent:
+            node = parent[0]
+
+    if cmds.nodeType(node) != "transform":
+        parents = cmds.listRelatives(
+            node,
+            parent=True,
+            fullPath=True,
+            type="transform"
+        ) or []
+
+        if not parents:
+            raise RuntimeError(
+                "La selección no corresponde a un grupo o malla."
+            )
+
+        node = parents[0]
+
+    return node
+
+
+def mesh_shapes_under(root):
+    shapes = cmds.listRelatives(
+        root,
+        allDescendents=True,
+        fullPath=True,
+        type="mesh"
+    ) or []
+
+    if cmds.nodeType(root) == "transform":
+        direct_shapes = cmds.listRelatives(
+            root,
+            shapes=True,
+            fullPath=True,
+            type="mesh"
+        ) or []
+
+        shapes.extend(direct_shapes)
+
+    valid_shapes = []
+
+    for shape in shapes:
+        try:
+            if cmds.getAttr(shape + ".intermediateObject"):
+                continue
+        except Exception:
+            continue
+
+        parent = cmds.listRelatives(
+            shape,
+            parent=True,
+            fullPath=True
+        ) or []
+
+        if parent:
+            valid_shapes.append(shape)
+
+    return sorted(set(valid_shapes))
+
+
+def category_for(transform):
+    name = short_name(transform).lower()
+
+    if any(word in name for word in (
+        "body",
+        "torso",
+        "basebody",
+        "base_body",
+        "skin_geo"
+    )):
+        return "body"
+
+    if "head" in name or "face" in name:
+        return "head"
+
+    if any(word in name for word in (
+        "eye",
+        "teeth",
+        "tooth",
+        "tongue",
+        "tong",
+        "brow",
+        "lash",
+        "mouth",
+        "lip"
+    )):
+        return "facial_parts"
+
+    if any(word in name for word in (
+        "hair",
+        "braid",
+        "ponytail"
+    )):
+        return "hair"
+
+    if any(word in name for word in (
+        "belt",
+        "boot",
+        "wrist",
+        "weapon",
+        "gun",
+        "access",
+        "strap",
+        "buckle",
+        "pad",
+        "armor"
+    )):
+        return "accessory"
+
+    if any(word in name for word in (
+        "cloth",
+        "shirt",
+        "pant",
+        "skirt",
+        "jacket",
+        "dress",
+        "top",
+        "short"
+    )):
+        return "clothing"
+
+    return "other"
+
+
+def dag_path(node):
+    selection = om.MSelectionList()
+    selection.add(node)
+    return selection.getDagPath(0)
+
+
+def topology_data(shape):
+    dag = dag_path(shape)
+    mesh_fn = om.MFnMesh(dag)
+
+    polygon_counts, polygon_connects = mesh_fn.getVertices()
+
+    counts = list(polygon_counts)
+    connects = list(polygon_connects)
+
+    triangles = sum(1 for count in counts if count == 3)
+    quads = sum(1 for count in counts if count == 4)
+    ngons = sum(1 for count in counts if count > 4)
+    degenerate_faces = sum(1 for count in counts if count < 3)
+
+    border_edges = 0
+
+    edge_iterator = om.MItMeshEdge(dag)
+
+    while not edge_iterator.isDone():
+        if edge_iterator.onBoundary():
+            border_edges += 1
+
+        edge_iterator.next()
+
+    valences = []
+
+    vertex_iterator = om.MItMeshVertex(dag)
+
+    while not vertex_iterator.isDone():
+        valences.append(
+            vertex_iterator.numConnectedEdges()
+        )
+
+        vertex_iterator.next()
+
+    signature = hashlib.sha256()
+
+    signature.update(
+        (
+            ",".join(map(str, counts)) + "|"
+        ).encode("utf-8")
+    )
+
+    signature.update(
+        ",".join(map(str, connects)).encode("utf-8")
+    )
+
+    face_count = len(counts)
+
+    return {
+        "vertices": mesh_fn.numVertices,
+        "edges": mesh_fn.numEdges,
+        "faces": face_count,
+        "triangles": triangles,
+        "quads": quads,
+        "ngons": ngons,
+        "degenerate_faces": degenerate_faces,
+
+        "quad_percent": round(
+            quads / float(face_count) * 100.0,
+            3
+        ) if face_count else 0.0,
+
+        "border_edges": border_edges,
+
+        "vertex_valence": {
+            "min": min(valences) if valences else 0,
+            "median": statistics.median(valences)
+            if valences else 0,
+            "max": max(valences) if valences else 0,
+            "valence_3": sum(
+                1 for value in valences if value == 3
+            ),
+            "valence_4": sum(
+                1 for value in valences if value == 4
+            ),
+            "valence_5_plus": sum(
+                1 for value in valences if value >= 5
+            )
+        },
+
+        "topology_hash": signature.hexdigest()
+    }
+
+
+def poly_problem_count(shape, flag):
+    try:
+        result = cmds.polyInfo(
+            shape,
+            **{flag: True}
+        ) or []
+
+        return len(result), result[:30]
+
+    except Exception as error:
+        return None, [
+            "No se pudo consultar: {}".format(error)
+        ]
+
+
+def skin_data(transform):
+    history = cmds.listHistory(
+        transform,
+        pruneDagObjects=True
+    ) or []
+
+    skin_clusters = cmds.ls(
+        history,
+        type="skinCluster"
+    ) or []
+
+    items = []
+
+    for skin_cluster in sorted(set(skin_clusters)):
+        influences = cmds.skinCluster(
+            skin_cluster,
+            query=True,
+            influence=True
+        ) or []
+
+        try:
+            max_influences = cmds.getAttr(
+                skin_cluster + ".maxInfluences"
+            )
+        except Exception:
+            max_influences = None
+
+        try:
+            normalization = cmds.getAttr(
+                skin_cluster + ".normalizeWeights"
+            )
+        except Exception:
+            normalization = None
+
+        try:
+            skinning_method = cmds.getAttr(
+                skin_cluster + ".skinningMethod"
+            )
+        except Exception:
+            skinning_method = None
+
+        items.append({
+            "skinCluster": skin_cluster,
+            "influence_count": len(influences),
+            "influences": influences,
+            "max_influences_setting": max_influences,
+            "normalize_weights_mode": normalization,
+            "skinning_method": skinning_method
+        })
+
+    return items
+
+
+def transform_state(transform):
+    scale = cmds.getAttr(
+        transform + ".scale"
+    )[0]
+
+    return {
+        "scale": [
+            round(value, 6)
+            for value in scale
+        ],
+
+        "has_negative_scale": any(
+            value < 0 for value in scale
+        ),
+
+        "visibility": bool(
+            cmds.getAttr(
+                transform + ".visibility"
+            )
+        )
+    }
+
+
+def analyze_mesh(shape):
+    transform = cmds.listRelatives(
+        shape,
+        parent=True,
+        fullPath=True
+    )[0]
+
+    topology = topology_data(shape)
+
+    non_manifold_edges, edge_samples = poly_problem_count(
+        shape,
+        "nonManifoldEdges"
+    )
+
+    non_manifold_vertices, vertex_samples = poly_problem_count(
+        shape,
+        "nonManifoldVertices"
+    )
+
+    lamina_faces, lamina_samples = poly_problem_count(
+        shape,
+        "laminaFaces"
+    )
+
+    topology.update({
+        "non_manifold_edges": non_manifold_edges,
+        "non_manifold_vertices": non_manifold_vertices,
+        "lamina_faces": lamina_faces,
+
+        "problem_samples": {
+            "non_manifold_edges": edge_samples,
+            "non_manifold_vertices": vertex_samples,
+            "lamina_faces": lamina_samples
+        }
+    })
+
+    try:
+        shells = cmds.polyEvaluate(
+            transform,
+            shell=True
+        )
+    except Exception:
+        shells = None
+
+    return {
+        "transform": transform,
+        "shape": shape,
+        "short_name": short_name(transform),
+        "category": category_for(transform),
+        "topology": topology,
+        "shells": shells,
+        "skin": skin_data(transform),
+        "transform_state": transform_state(transform)
+    }
+
+
+def build_summary(meshes):
+    summary = {
+        "mesh_count": len(meshes),
+        "vertices": 0,
+        "edges": 0,
+        "faces": 0,
+        "triangles": 0,
+        "quads": 0,
+        "ngons": 0,
+        "border_edges": 0,
+        "skinned_meshes": 0
+    }
+
+    categories = {}
+
+    for mesh in meshes:
+        topology = mesh["topology"]
+
+        for key in (
+            "vertices",
+            "edges",
+            "faces",
+            "triangles",
+            "quads",
+            "ngons",
+            "border_edges"
+        ):
+            summary[key] += topology[key]
+
+        if mesh["skin"]:
+            summary["skinned_meshes"] += 1
+
+        category = mesh["category"]
+
+        categories[category] = (
+            categories.get(category, 0) + 1
+        )
+
+    if summary["faces"]:
+        summary["quad_percent"] = round(
+            summary["quads"]
+            / float(summary["faces"])
+            * 100.0,
+            3
+        )
+    else:
+        summary["quad_percent"] = 0.0
+
+    summary["categories"] = categories
+
+    return summary
+
+
+def write_csv(path, meshes):
+    fields = [
+        "short_name",
+        "category",
+        "vertices",
+        "edges",
+        "faces",
+        "quads",
+        "triangles",
+        "ngons",
+        "quad_percent",
+        "border_edges",
+        "non_manifold_edges",
+        "non_manifold_vertices",
+        "lamina_faces",
+        "shells",
+        "is_skinned",
+        "skin_clusters",
+        "topology_hash"
+    ]
+
+    with open(
+        path,
+        "w",
+        newline="",
+        encoding="utf-8-sig"
+    ) as file_handle:
+
+        writer = csv.DictWriter(
+            file_handle,
+            fieldnames=fields
+        )
+
+        writer.writeheader()
+
+        for mesh in meshes:
+            topology = mesh["topology"]
+
+            writer.writerow({
+                "short_name": mesh["short_name"],
+                "category": mesh["category"],
+                "vertices": topology["vertices"],
+                "edges": topology["edges"],
+                "faces": topology["faces"],
+                "quads": topology["quads"],
+                "triangles": topology["triangles"],
+                "ngons": topology["ngons"],
+                "quad_percent": topology["quad_percent"],
+                "border_edges": topology["border_edges"],
+
+                "non_manifold_edges":
+                    topology["non_manifold_edges"],
+
+                "non_manifold_vertices":
+                    topology["non_manifold_vertices"],
+
+                "lamina_faces":
+                    topology["lamina_faces"],
+
+                "shells": mesh["shells"],
+                "is_skinned": bool(mesh["skin"]),
+
+                "skin_clusters": ";".join(
+                    item["skinCluster"]
+                    for item in mesh["skin"]
+                ),
+
+                "topology_hash":
+                    topology["topology_hash"]
+            })
+
+
+def run():
+    root = selected_root()
+    namespace = namespace_of(root)
+
+    shapes = mesh_shapes_under(root)
+
+    if not shapes:
+        raise RuntimeError(
+            "El grupo seleccionado no contiene "
+            "mallas poligonales visibles."
+        )
+
+    print(
+        "[Topology QA] Analizando {} mallas bajo {}..."
+        .format(len(shapes), root)
+    )
+
+    meshes = []
+
+    for index, shape in enumerate(shapes, 1):
+        print(
+            "[Topology QA] {}/{} — {}"
+            .format(
+                index,
+                len(shapes),
+                short_name(shape)
+            )
+        )
+
+        try:
+            meshes.append(
+                analyze_mesh(shape)
+            )
+
+        except Exception as error:
+            meshes.append({
+                "shape": shape,
+                "short_name": short_name(shape),
+                "error": str(error)
+            })
+
+    valid_meshes = [
+        mesh for mesh in meshes
+        if "topology" in mesh
+    ]
+
+    unknown_nodes = cmds.ls(
+        type="unknown"
+    ) or []
+
+    unknown_plugins = cmds.unknownPlugin(
+        query=True,
+        list=True
+    ) or []
+
+    joints = cmds.listRelatives(
+        root,
+        allDescendents=True,
+        fullPath=True,
+        type="joint"
+    ) or []
+
+    report = {
+        "report_version": "1.0.0",
+        "character": MODEL_NAME,
+        "scene": cmds.file(
+            query=True,
+            sceneName=True
+        ),
+        "root": root,
+        "namespace": namespace,
+        "generated_at": datetime.datetime.now().isoformat(
+            timespec="seconds"
+        ),
+        "maya_version": cmds.about(
+            version=True
+        ),
+        "linear_unit": cmds.currentUnit(
+            query=True,
+            linear=True
+        ),
+        "unknown_nodes": unknown_nodes,
+        "unknown_plugins": unknown_plugins,
+        "joint_count_under_root": len(joints),
+        "summary": build_summary(valid_meshes),
+        "meshes": meshes
+    }
+
+    os.makedirs(
+        OUTPUT_DIR,
+        exist_ok=True
+    )
+
+    timestamp = datetime.datetime.now().strftime(
+        "%Y%m%d_%H%M%S"
+    )
+
+    base_name = safe_filename(
+        MODEL_NAME
+        + "_topology_report_"
+        + timestamp
+    )
+
+    json_path = os.path.join(
+        OUTPUT_DIR,
+        base_name + ".json"
+    )
+
+    csv_path = os.path.join(
+        OUTPUT_DIR,
+        base_name + ".csv"
+    )
+
+    with open(
+        json_path,
+        "w",
+        encoding="utf-8"
+    ) as file_handle:
+
+        json.dump(
+            report,
+            file_handle,
+            ensure_ascii=False,
+            indent=2
+        )
+
+    write_csv(
+        csv_path,
+        valid_meshes
+    )
+
+    if valid_meshes:
+        largest_mesh = max(
+            valid_meshes,
+            key=lambda item:
+                item["topology"]["vertices"]
+        )
+
+        cmds.select(
+            largest_mesh["transform"],
+            replace=True
+        )
+
+    print("\n[Topology QA] REPORTE TERMINADO")
+    print("Modelo: {}".format(MODEL_NAME))
+    print("JSON: {}".format(json_path))
+    print("CSV : {}".format(csv_path))
+    print("Resumen: {}".format(report["summary"]))
+
+    cmds.inViewMessage(
+        amg="<hl>Topology QA:</hl> reporte creado",
+        pos="topCenter",
+        fade=True
+    )
+
+    return json_path, csv_path
+
+
+run()
